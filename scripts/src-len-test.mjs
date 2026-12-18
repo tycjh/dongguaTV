@@ -50,9 +50,9 @@ ok(coreM, 'index.html 有 <dg-src-len-core> 段');
 const CORE = new Function(coreM[1] + '\nreturn { SRC_LEN, dgSrcLenNet, dgSrcLenVote, dgSrcLenJudge };')();
 const { SRC_LEN, dgSrcLenNet, dgSrcLenVote, dgSrcLenJudge } = CORE;
 
-const METHODS = ['srcProfile', '_srcFilterOn', '_srcClipOn', '_clipNativeBadMap', '_clipNativeBad', '_clipNativeSet', '_srcUnreach', '_kzWorkerOk', 'srcGroupOf', '_srcAdBad', 'srcTierRank', '_srcResRankOf', 'srcResRank', 'srcResLabel', 'srcTierLabel', 'srcTitle', '_resTagOf', '_srcResMemo', '_srcRealRes', '_srcResOf', '_srcSetRes', '_srcNoteRes',
-    '_srcReachClass', '_pickPreferred', '_autoPick', '_earlyPick', '_srcLogTag', '_failoverNext', '_isKzSource', '_epMatchKey',
-    '_srcLenId', '_srcLenPub', 'srcLongSec', 'srcLenNote', '_srcLenArm', '_srcLenTick', '_srcLenStable', '_srcLenEpUrl', '_srcLenPlan', '_srcLenFetch', '_srcLenFinish', '_srcLenUiBusy', '_srcLenPin', '_srcLenPublish', '_srcLenDem', '_srcLenKeep'];
+const METHODS = ['srcProfile', '_srcFilterOn', '_srcClipOn', '_clipNativeBadMap', '_clipNativeBad', '_clipNativeSet', '_srcUnreach', '_kzWorkerOk', 'srcGroupOf', '_srcAdBad', 'srcTierRank', '_srcResRankOf', 'srcResRank', 'srcResLabel', 'srcTierLabel', 'srcTitle', 'srcSpeedText', '_resTagOf', '_srcResMemo', '_srcRealRes', '_srcResOf', '_srcSetRes', '_srcNoteRes',
+    '_srcReachClass', '_pickPreferred', '_segSp', '_segRaw', '_segFull', '_srcBetter', '_autoPick', '_autoPickIn', '_earlyPick', '_srcLogTag', '_failoverNext', '_isKzSource', '_epMatchKey',
+    '_srcLenId', '_srcLenPub', 'srcLongSec', 'srcLenNote', '_srcLenArm', '_srcLenUiInit', '_srcLenTick', '_srcLenStable', '_srcLenEpUrl', '_srcLenPlan', '_srcLenFetch', '_srcLenFinish', '_srcLenUiBusy', '_srcLenPin', '_srcLenPublish', '_srcLenDem', '_srcLenKeep'];
 const COMPUTED = ['playableSources', 'sourceGroups', 'availableSources', 'fastSources', 'slowSources'];
 let objSrc = '{\n';
 METHODS.forEach(n => { const m = extractMember(n); objSrc += '  ' + (m.isAsync ? 'async ' : '') + n + '(' + m.params + ') ' + m.body + ',\n'; });
@@ -175,8 +175,9 @@ console.log('[2] 净时长对照 worker');
     const BASE = new URL('https://example.com/a/b/index.m3u8');
     const sumT = t => t.split(/\r?\n/).filter(l => l.startsWith('#EXTINF:')).reduce((a, l) => a + (parseFloat(l.slice(8)) || 0), 0);
     const FIX = path.join(root, 'scripts/fixtures/worker');
-    const CLOSE = ['1080zyk_dune', 'aqyzy_boys1', 'bf13_e1', 'dynet_e1', 'ffzy_v1', 'hongniu_lx1', 'huya_lx1', 'ikun_e3', 'kz_dm84_5772_dytt', 'kz_moonci_335_hls', 'mdzy_chunk20_e3', 'rycj_hp1', 'rycj_lx1', 'rycj_lx24', 'wujin_e1', 'yinghua_e1', 'yinghua_e3', 'z360_e1'];
-    const NODATA = ['qwe_zuid_e1', 'qwe_zuid_e2', 'wsyzy_fhl1'];
+    const CLOSE = ['1080zyk_dune', 'aqyzy_boys1', 'bf13_e1', 'dynet_e1', 'ffzy_v1', 'hongniu_lx1', 'huya_lx1', 'ikun_e3', 'kz_dm84_5772_dytt', 'kz_moonci_335_hls', 'mdzy_chunk20_e3', 'rycj_hp1', 'rycj_lx1', 'rycj_lx24', 'wujin_e1', 'yinghua_e1', 'yinghua_e3', 'z360_e1',
+        'ffzy_tail_e1', 'ffzy_tail_x2'];   // 2026-12 普查:和 worker 离线(没核 PTS)的结果一致 —— 核过之后片尾 33-53s 正片会留下
+    const NODATA = ['qwe_zuid_e1', 'qwe_zuid_e2', 'wsyzy_fhl1', 'qwe_niuniu_yyv_e1', 'qwe_yaya_yyv_e8', 'qwe_zuid_yyv_e1'];
     const out = {};
     for (const f of fs.readdirSync(FIX).filter(x => x.endsWith('.m3u8'))) {
         const t = fs.readFileSync(path.join(FIX, f), 'utf8');
@@ -184,9 +185,12 @@ console.log('[2] 净时长对照 worker');
         const net = dgSrcLenNet(p.groups, p.frags.reduce((a, s) => a + s.duration, 0));
         out[f.replace('.m3u8', '')] = net ? net.d - sumT(W.rewriteM3u8(t, BASE, 'https://w.example')) : null;
     }
+    // worker v2.10 按目录认出外来插播,留下两段插播之间 / 之后的正片;这里只看文本(dgSrcLenNet 注释),照旧把那组减掉 → 少算这么多(低于 TH 30s)
+    const DIRGAP = { ikun_chunk20_e73: -21.2, ikun_chunk20_e71: -16.2 };
     CLOSE.forEach(k => ok(out[k] != null && Math.abs(out[k]) < 0.5, k + ':与 worker 剪后时长差 <0.5s', out[k]));
     NODATA.forEach(k => eq(out[k], null, k + ':清单结构看不懂 → 无数据'));
-    eq(Object.keys(out).length, CLOSE.length + NODATA.length, '夹具全部覆盖,没有漏算的清单');
+    Object.keys(DIRGAP).forEach(k => ok(out[k] != null && Math.abs(out[k] - DIRGAP[k]) < 0.5 && -DIRGAP[k] < SRC_LEN.TH, k + ':比 worker 少算 ' + -DIRGAP[k] + 's(worker 按目录留下的正片,低于阈值)', out[k]));
+    eq(Object.keys(out).length, CLOSE.length + NODATA.length + Object.keys(DIRGAP).length, '夹具全部覆盖,没有漏算的清单');
 }
 
 // ============ 3) 判定 ============
@@ -992,13 +996,13 @@ console.log('[11] 静态守卫');
     ok(/<div v-else class="ep-grid"/.test(html), '模板:选集 .ep-grid');
     ok(/<div class="detail-overlay"/.test(html) && /\.detail-overlay \{[^}]*overflow-y: auto/.test(html.replace(/\r/g, '')), '模板:滚动容器 .detail-overlay');
     ok(/<div class="player-box"/.test(html), '模板:播放器 .player-box');
-    for (const n of ['_pickPreferred', '_autoPick', '_earlyPick']) ok(!/availableSources|sourceGroups|fastSources|slowSources/.test(memberText(n)), n + ' 不读显示顺序');
+    for (const n of ['_pickPreferred', '_autoPick', '_autoPickIn', '_segPlan', '_earlyPick']) ok(!/availableSources|sourceGroups|fastSources|slowSources/.test(memberText(n)), n + ' 不读显示顺序');
     const pillTpl = html.slice(html.indexOf('<div v-for="(source, i) in g.items" class="source-pill"'), html.indexOf('<div v-if="srcLenNote()"'));
     ok(/<span v-if="srcLongSec\(source\)" class="src-geo">可能有广告<\/span>/.test(pillTpl), '标签:每组都显示,只看 srcLongSec');
     const note = /<div v-if="srcLenNote\(\)"[^>]*>([^<]*)</.exec(html);
     ok(note && !/选没标|避开/.test(note[1]) && /没标不代表没有/.test(note[1]), '说明行不建议"选没标的"(没标的线路很多根本没比过),并写明这一点', note && note[1]);
     ok(/this\._srcResSniffPlay\(\);[^\n]*\n\s*this\._srcLenTick\(\);/.test(html), 'timeupdate 里挂 tick');
-    ok(/currentUrl\(v\) \{ if \(v\) this\._favOnPlay\(\); this\._srcLenArm\(\); \}/.test(html), 'watch.currentUrl 里武装 / 失效');
+    ok(/currentUrl\(v\) \{ if \(v\) \{ this\._favOnPlay\(\); this\._epScrollActive\(\); \} this\._srcLenArm\(\); \}/.test(html), 'watch.currentUrl 里武装 / 失效(有地址时还把正在播的那集滚进选集栏可见处)');
     const tpl = html.slice(html.indexOf('class="source-pill"'), html.indexOf('<!-- 全部不可用提示 -->'));
     ok(/srcLongSec\(source\)/.test(tpl) && /srcLenNote\(\)/.test(tpl), '模板挂了角标和说明行');
     ok(!/_srcLen/.test(tpl), '模板不用下划线方法(Vue3 模板读不到)');

@@ -32,6 +32,10 @@ try { require('../lib/hls-cut').registerStub(app); } catch (e) { console.warn('[
 // 🏷️ 资源站档案(徽章/选源偏好):与 server.js 共用 lib/site-profiles(静态 require,Vercel 才会把 profiles.json 打包)。
 //    加载失败/查询抛错只是不带徽章,绝不影响搜索与播放。
 let siteProfiles = null;
+let relevance = null;   // 🔎 搜索结果相关度(与 server.js 共用)
+try { relevance = require('../lib/search-relevance'); } catch (e) { console.warn('[Relevance] 模块加载失败,搜索结果不过滤:', e.message); }
+let toHans = (s) => s;   // 🈶 繁体搜索词 → 简体(与 server.js 共用 lib/title-fix/hans.js)
+try { toHans = require('../lib/title-fix/hans').toHans; } catch (e) { console.warn('[Hans] 模块加载失败,繁体词照原样搜:', e.message); }
 try { siteProfiles = require('../lib/site-profiles'); } catch (e) { console.warn('[SiteProfiles] 模块加载失败,线路徽章已禁用:', e.message); }
 const profOf = (site) => {
     if (!siteProfiles) return undefined;   // undefined → JSON 里没有 site_profile 字段,前端回退 /api/sites 的 profiles 表
@@ -1061,21 +1065,24 @@ function danmakuHintKind(hints) {
     if (hints && hints.kind) return hints.kind === 'amovie' ? 'movie' : hints.kind;
     return danmakuKindOfOurs(hints && hints.type, hints && hints.eps);
 }
-// 弹幕请求 id 解析(两后端共用,纯函数):剧名|集名|版本[|k:类型|t:资源站分类|y:年份|n:集数|d:我方视频时长秒]。只认这几个前缀,其它段忽略。
+// 弹幕请求 id 解析(两后端共用,纯函数):剧名|集名|版本[|k:类型|t:资源站分类|y:年份|n:集数|d:我方视频时长秒|c:用户挑的候选]。只认这几个前缀,其它段忽略。
 //   缓存键只带真正影响匹配的部分(类型 + 年份):同名的综艺与电影、不同年份的翻拍各自缓存;集数会随更新变,不进键。
+//   c:(「弹幕不对?换一个」,见 danmakuCandId / danmakuForcedPool):键末尾单独带上 —— 用户挑的那一份和自动匹配的各存各的,谁也不覆盖谁;
+//   不带 c: 的键与以前一字不差。
 function danmakuParseId(id) {
     const hints = {};
     let title = '', ep = '';
     try {
         const parts = String(id || '').split('|'); title = (parts[0] || '').trim(); ep = (parts[1] || '').trim();
         for (const p of parts.slice(2)) {
-            const m = String(p).match(/^([ktynd]):(.{1,40})$/);
+            const m = String(p).match(/^([ktyndc]):(.{1,40})$/);
             if (!m) continue;
             if (m[1] === 't') hints.type = m[2].trim();
             else if (m[1] === 'k' && /^(tv|anime|movie|amovie|variety|short|series)$/.test(m[2])) hints.kind = m[2];
             else if (m[1] === 'y' && /^(19|20)\d{2}$/.test(m[2])) hints.year = Number(m[2]);
             else if (m[1] === 'n' && /^\d{1,5}$/.test(m[2])) hints.eps = Number(m[2]);
             else if (m[1] === 'd' && /^\d{2,5}$/.test(m[2]) && +m[2] >= 30) hints.dur = Number(m[2]);   // 我方视频时长(秒),见 danmakuAirDatePick
+            else if (m[1] === 'c' && /^[a-z0-9]{4,12}$/.test(m[2])) hints.cand = m[2];   // 用户挑的候选编号,见 danmakuForcedPool
         }
     } catch (e) { }
     const k = hints.kind || danmakuKindOfOurs(hints.type, hints.eps);
@@ -1084,7 +1091,7 @@ function danmakuParseId(id) {
     const yearM = title.match(/(?:19|20)\d{2}/);
     const py = yearM ? yearM[0] : (hints.year ? String(hints.year) : '');
     const qd = hints.dur && danmakuAirDateTarget(ep, py) ? '|qd' + Math.round(Math.log(hints.dur) / Math.log(1.04)) : '';
-    const cacheKey = title + '|' + ep + (k ? '|k:' + k : '') + (hints.year ? '|y:' + hints.year : '') + qd;
+    const cacheKey = title + '|' + ep + (k ? '|k:' + k : '') + (hints.year ? '|y:' + hints.year : '') + qd + (hints.cand ? '|c:' + hints.cand : '');
     return { title, ep, hints, cacheKey };
 }
 // 🏷️ 这一集弹幕的平台来源(两后端共用,纯函数):前端只对芒果(imgo)做按集自动校正 —— 芒果弹幕的时间轴和多数线路过 Worker 后一致,腾讯等不一致
@@ -1101,6 +1108,75 @@ function danmakuSourceOf(episode) {
     const byHost = hit ? hit[1] : '';
     if (byHost && tag && !tag.startsWith(byHost)) return '';
     return byHost || tag;
+}
+// 🔁 「弹幕不对?换一个」(两后端共用,纯函数;回归 scripts/danmaku-pick-test.mjs):自动匹配挑错了(同名不同年、第二季配成第一季、综艺特别篇…),
+//   用户在弹幕设置里从候选列表(/api/danmaku/cands,见 danmakuCandList)挑一部,前端把 |c:<编号> 加进弹幕 id,之后这部剧各集都用它。
+//   编号 = 去掉" from 来源"后的 animeTitle 的哈希:各个 danmu_api 实例、不同时间搜出来的同一部都是同一个号;
+//   同一部在几个来源各有一条(from 360 / from tencent)算一个,取弹幕时按平台依次试(和自动匹配的多平台回退一样)。
+function danmakuCandId(a) {
+    const s = String((a && a.animeTitle) || '').replace(/\s*from\s+[a-z0-9_]+\s*$/i, '').replace(/\s+/g, ' ').trim().toLowerCase();   // 真实格式"片名(2023)【电视剧】from 360","from"前常没有空格
+    if (!s) return '';
+    let h = 0x811c9dc5;
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+    return h.toString(36).padStart(7, '0');
+}
+const DANMAKU_PICK_PLAT = { iqiyi: 0, qq: 1, tencent: 1, youku: 2, bilibili: 3, mango: 4, imgo: 4, '360': 5, migu: 9 };
+// 用户挑了候选(c:):只用这一部(它在各来源的那几条,按平台弹幕量排),不再按名字 / 类型 / 年份 / 季号排除 —— 用户看过、认定就是它。
+//   bestTier 记 1(高贴合):这份弹幕的缓存键只属于这个选择(见 danmakuParseId),长存也碰不到自动匹配那份。搜出来的里面没有这一部 → 空池(这次没有弹幕)
+function danmakuForcedPool(animes, cand) {
+    const platOf = a => { const m = String((a && a.animeTitle) || '').match(/from\s+([a-z0-9]+)/i); return m ? m[1].toLowerCase() : ''; };
+    const pool = (animes || []).filter(a => a && Array.isArray(a.episodes) && a.episodes.length && danmakuCandId(a) === cand)
+        .sort((a, b) => (DANMAKU_PICK_PLAT[platOf(a)] ?? 6) - (DANMAKU_PICK_PLAT[platOf(b)] ?? 6));
+    return pool.length ? { pool, bestTier: 1, why: 'forced c:' + cand } : { pool, bestTier: 9, why: 'forced c:' + cand + ' 不在搜索结果里' };
+}
+// 候选列表:先是自动匹配用的那一档(按它的顺序),再是其余搜到的(名字越像、年份越近越靠前);同一部合成一条,最多 20 条。
+//   auto = 自动匹配多半用的是哪一部(和 fetchDanmakuFromInstance 同序:日期式综艺按腾讯认集时是带那个腾讯地址的候选,
+//   否则池子前 3 个里第一个配得上这一集的)。只是估计(没算瞬时失败、福盈 / danmu_api 取到空),前端拿它标「自动」
+function danmakuCandList(animes, title, ep, hints) {
+    hints = hints || {};
+    const byTitle = new Map();   // 几个实例搜回来的同一条只留一份(集数多的)
+    for (const a of animes || []) {
+        if (!a || !a.animeTitle || !Array.isArray(a.episodes) || !a.episodes.length) continue;
+        const o = byTitle.get(a.animeTitle);
+        if (!o || a.episodes.length > o.episodes.length) byTitle.set(a.animeTitle, a);
+    }
+    const all = [...byTitle.values()];
+    const { pool } = danmakuRankCandidates(all, title, hints);
+    const yearM = String(title || '').match(/(?:19|20)\d{2}/);
+    const preferYear = yearM ? yearM[0] : (Number(hints.year) > 1900 ? String(Number(hints.year)) : null);
+    let autoA = null;
+    if (Number(hints.dur) > 0 && danmakuAirDateTarget(ep, preferYear)) {
+        const cid = danmakuPoolQqCid(pool);
+        if (cid) autoA = pool.find(a => a.episodes.some(e => { const v = danmakuQqVid(e && e.url); return !!v && v.cid === cid; })) || null;
+    }
+    if (!autoA) autoA = pool.slice(0, 3).find(a => pickDanmakuEpisode(a.episodes, ep, preferYear)) || null;
+    const strip = s => String(s || '').replace(/\s*from\s+[a-z0-9_]+\s*$/i, '');
+    const nrm = s => String(s || '').replace(/[\s·•・.。,，、:：;；!！?？'"‘’“”「」『』《》〈〉<>\-—–_~～/\\|]/g, '').toLowerCase();
+    const coreOf = s => nrm(strip(s).split(/[(（【\[]/)[0]);
+    const ct = coreOf(title);
+    const ourYear = (yearM ? Number(yearM[0]) : 0) || (Number(hints.year) > 1900 ? Number(hints.year) : 0);
+    const yearOf = a => { const m = String(a.animeTitle).match(/[(（]((?:19|20)\d{2})[)）]/); return m ? Number(m[1]) : 0; };
+    const near = a => { const c = coreOf(a.animeTitle); return c === ct ? 0 : (c && ct && (c.includes(ct) || ct.includes(c))) ? 1 : 2; };
+    const yd = a => { const y = yearOf(a); return (ourYear && y) ? Math.abs(y - ourYear) : 50; };
+    const inPool = new Set(pool);
+    const rest = all.filter(a => !inPool.has(a)).map((a, i) => ({ a, i }))
+        .sort((x, y) => (near(x.a) - near(y.a)) || (yd(x.a) - yd(y.a)) || (x.i - y.i)).map(x => x.a);
+    const list = [], at = new Map();
+    for (const a of pool.concat(rest)) {
+        const id = danmakuCandId(a);
+        if (!id) continue;
+        const plat = danmakuSourceOf(a.episodes[0]) || (String(a.animeTitle).match(/from\s+([a-z0-9_]+)\s*$/i) || [])[1] || '';
+        const had = at.get(id);
+        if (had) { if (plat && !had.plats.includes(plat.toLowerCase())) had.plats.push(plat.toLowerCase()); had.eps = Math.max(had.eps, a.episodes.length); continue; }
+        if (list.length >= 20) continue;
+        const s = strip(a.animeTitle).trim(), y = yearOf(a);
+        const cat = (s.match(/【([^】]{1,10})】\s*$/) || [])[1] || '';
+        const name = s.replace(/【[^】]*】\s*$/, '').replace(/\s*[(（](?:19|20)\d{2}[)）]\s*/, ' ').trim() || s;
+        const e = { id, name: name.slice(0, 60), year: y ? String(y) : '', cat, eps: a.episodes.length, plats: plat ? [plat.toLowerCase()] : [] };
+        at.set(id, e);
+        list.push(e);
+    }
+    return { list, auto: autoA ? danmakuCandId(autoA) : '' };
 }
 // ⛔ 以下联网(非纯函数),scripts/danmaku-match-test.mjs 抽取的纯函数区到此为止
 // 腾讯选集接口一页。同一页全站共享:并发只打一次、固定 5s 超时(不随调用方剩余时间缩短,慢页照样落进缓存给后来的人用)。
@@ -1225,8 +1301,8 @@ async function danmakuQqDay(cid, target, deadline) {
     if (status !== 'failed' && ![...day.values()].some(it => !it.trailer) && newestReal && target > newestReal && days(newestReal, target) <= 14) status = await crawl(180000);
     return { status, items: [...day.values()], pages };
 }
-// 从【一个 danmu_api 实例】取某剧某集弹幕：搜索 → 同剧多平台(iqiyi/360/...)回退 → 返回 DPlayer 数组(空=该实例没取到)
-async function fetchDanmakuFromInstance(base, token, title, ep, hints) {
+// 在【一个 danmu_api 实例】上按剧名搜候选(取弹幕和「弹幕不对?换一个」的候选列表共用):首个搜索出错照旧抛出,搜不到换季号写法再搜
+async function danmakuSearch(base, token, title) {
     base = String(base).replace(/\/$/, '');
     const prefix = token ? `/${encodeURIComponent(token)}` : '';
     const nt = String(title || '').replace(/\s+/g, '').toLowerCase();
@@ -1271,10 +1347,19 @@ async function fetchDanmakuFromInstance(base, token, title, ep, hints) {
             danmakuSearchCache.set(skey, { animes, expiry: Date.now() + DANMAKU_SEARCH_TTL });
         }
     }
+    return animes;
+}
+// 从【一个 danmu_api 实例】取某剧某集弹幕：搜索 → 同剧多平台(iqiyi/360/...)回退 → 返回 DPlayer 数组(空=该实例没取到)
+async function fetchDanmakuFromInstance(base, token, title, ep, hints) {
+    base = String(base).replace(/\/$/, '');
+    const prefix = token ? `/${encodeURIComponent(token)}` : '';
+    const nt = String(title || '').replace(/\s+/g, '').toLowerCase();
+    const animes = await danmakuSearch(base, token, title);
     const singleInstance = /^(1|true|yes|on)$/i.test(String(process.env.DANMU_API_SINGLE_INSTANCE || '').trim());
     if (!singleInstance && animes.some(a => (a.episodes || []).length) && !animes.some(a => (a.episodes || []).some(e => e && e.url !== undefined))) danmakuWarnNoUrl(base);
-    // 🏅 候选排序见 danmakuRankCandidates(分档 + 类型 + 年份 + 季号 + 平台)
-    const { pool, bestTier, why } = danmakuRankCandidates(animes, title, hints);
+    // 🏅 候选排序见 danmakuRankCandidates(分档 + 类型 + 年份 + 季号 + 平台);用户挑了候选(c:)就只用那一部(见 danmakuForcedPool)
+    const forced = !!(hints && hints.cand);
+    const { pool, bestTier, why } = forced ? danmakuForcedPool(animes, hints.cand) : danmakuRankCandidates(animes, title, hints);
     if (!pool.length) { console.log(`[弹幕诊断] "${title}" @${base}: ${animes.length} 个候选里没有可用的(${why})`); return []; }
     const platOf = s => { const m = String(s || '').match(/from\s+([a-z0-9]+)/i); return m ? m[1].toLowerCase() : ''; };
     const yearM = String(title).match(/(?:19|20)\d{2}/);
@@ -1283,6 +1368,7 @@ async function fetchDanmakuFromInstance(base, token, title, ep, hints) {
     // 📅 腾讯综艺 + 日期式集名 + 前端给了时长:以腾讯为准(见 danmakuAirDatePick)。腾讯说不清(没有/不止一条对得上/没抓全/连不上)就没有,
     //   并告诉赛跑别的实例别按旧规则猜(_veto,见 danmakuRaceVerdict;对抗审查:aiyifan/360 这样猜,同一天几条里常挑错)。
     //   这个实例的候选里没有腾讯地址时,用别的实例认出过的 cid(danmakuQqCidMemo)。
+    //   用户挑的候选(forced):只认它自己的腾讯地址;别的实例记下的 cid 是自动匹配认的那部,不读也不写(否则用户的选择会被换回去 / 带偏自动匹配)
     const ourDur = (hints && Number(hints.dur)) || 0;
     const airTarget = ourDur > 0 ? danmakuAirDateTarget(ep, preferYear) : '';
     const urlUnsupported = () => { const t = danmakuUrlMode.get(base); return !!t && Date.now() - t < 3600e3; };
@@ -1290,7 +1376,8 @@ async function fetchDanmakuFromInstance(base, token, title, ep, hints) {
     if (airTarget && !urlUnsupported()) {
         cid = danmakuPoolQqCid(pool);
         const mk = nt + '|' + (preferYear || '');
-        if (cid) {
+        if (forced) { /* 只用候选自己的 cid */ }
+        else if (cid) {
             if (danmakuQqCidMemo.size >= 500) { const k = danmakuQqCidMemo.keys().next().value; if (k !== undefined) danmakuQqCidMemo.delete(k); }
             danmakuQqCidMemo.set(mk, { cid, expiry: Date.now() + 24 * 3600e3 });
         } else { const m = danmakuQqCidMemo.get(mk); if (m && m.expiry > Date.now()) cid = m.cid; }
@@ -1460,6 +1547,27 @@ app.get('/api/danmaku/v3/', async (req, res) => {
     }
 });
 app.post('/api/danmaku/v3/', (req, res) => res.json({ code: 0, msg: '' }));
+// 🔁 「弹幕不对?换一个」的候选列表(与 server.js 同口径,见那边注释):GET /api/danmaku/cands?id=<弹幕 id,不带 c:> → { code, list, auto }
+app.get('/api/danmaku/cands', async (req, res) => {
+    const none = { code: 0, list: [], auto: '' };
+    res.set('Cache-Control', 'no-store');
+    if (!process.env.DANMU_API_URL) return res.json(none);
+    const { title, ep, hints } = danmakuParseId(req.query.id);
+    if (!title) return res.json(none);
+    if (!danmakuBudgetOk(req)) return res.json(Object.assign({}, none, { why: 'busy' }));
+    try {
+        const bases = String(process.env.DANMU_API_URL || '').split(',').map(s => s.trim()).filter(Boolean);
+        const tokens = String(process.env.DANMU_API_TOKEN || '').split(',').map(s => s.trim());
+        const cap = p => Promise.race([p, new Promise(r => setTimeout(() => r(null), process.env.VERCEL ? 8000 : 25000))]);
+        const lists = await Promise.all(bases.map((b, i) => cap(danmakuSearch(b, tokens.length > 1 ? (tokens[i] || '') : (tokens[0] || ''), title).catch(() => null))));
+        const animes = [].concat(...lists.filter(Boolean));
+        if (!animes.length && lists.some(l => !l)) return res.json(Object.assign({}, none, { why: 'fail' }));
+        return res.json(Object.assign({ code: 0 }, danmakuCandList(animes, title, ep, hints)));
+    } catch (e) {
+        console.error('[弹幕] 候选列表失败:', e.message);
+        return res.json(Object.assign({}, none, { why: 'fail' }));
+    }
+});
 
 // 📊 观看/分享统计:无状态后端没有 SQLite,/api/config 报 watch_stats:false 前端根本不会来;万一来了(旧缓存页面)一律 204 静默丢弃
 app.post(['/api/stats/watch', '/api/stats/share', '/api/stats/share-open'], (req, res) => res.status(204).set('Cache-Control', 'no-store').end());
@@ -1471,6 +1579,12 @@ app.get('/api/favorites', (req, res) => res.set('Cache-Control', 'no-store').jso
 app.post('/api/favorites/status', (req, res) => res.set('Cache-Control', 'no-store').json({ enabled: false, status: {} }));
 app.post(['/api/favorites/add', '/api/favorites/remove', '/api/favorites/seen'], (req, res) => res.set('Cache-Control', 'no-store').json({ ok: false, enabled: false }));
 app.get('/api/popular', (req, res) => res.set('Cache-Control', 'no-store').json({ window: '7d', items: [] }));
+// 💬 评论 / 用户弹幕(见 lib/comments)要 SQLite → 无状态后端关闭:/api/config 报 comments_enabled:false 前端不显示评论区;
+//    播放器的 danmaku.addition 只在开启时才挂,万一来了(旧缓存页面)回空列表 / 发不出去
+app.get('/api/udanmaku/v3/', (req, res) => res.set('Cache-Control', 'no-store').json({ code: 0, version: 3, data: [], msg: '' }));
+app.post('/api/udanmaku/v3/', (req, res) => res.set('Cache-Control', 'no-store').json({ code: 1, error: 'disabled', msg: '本站没开弹幕发送' }));
+app.get(['/api/comments', '/api/comments/replies', '/api/comments/danmaku'], (req, res) => res.set('Cache-Control', 'no-store').json({ enabled: false, items: [], total: 0, page: 1, pages: 1 }));
+app.post(['/api/comments', '/api/comments/like', '/api/comments/report', '/api/comments/delete'], (req, res) => res.set('Cache-Control', 'no-store').json({ ok: false, error: 'disabled', msg: '本站没开评论' }));
 
 // ========== API: /api/config ==========
 app.get('/api/config', (req, res) => {
@@ -1490,7 +1604,8 @@ app.get('/api/config', (req, res) => {
         hls_cut: false,  // ✂️ 无状态后端托管不了剪后的清单(见 lib/hls-cut)
         watch_stats: false,  // 📊 观看/分享统计要 SQLite(见 lib/user-stats)→ 前端不计时、分享链不带 s=
         push_enabled: false,       // 🔔 推送订阅要 SQLite(见 lib/webpush)
-        favorites_enabled: false   // ❤️ 服务器收藏/更新检查要 SQLite + 常驻进程(见 lib/favorites)→ 前端只用本机收藏
+        favorites_enabled: false,  // ❤️ 服务器收藏/更新检查要 SQLite + 常驻进程(见 lib/favorites)→ 前端只用本机收藏
+        comments_enabled: false    // 💬 评论 / 用户弹幕要 SQLite(见 lib/comments)
     });
 });
 
@@ -1598,7 +1713,7 @@ app.get('/api/tmdb-proxy', async (req, res) => {
 // ========== API: /api/tmdb-image (图片代理 - 仅流式转发) ==========
 app.get('/api/tmdb-image/:size/:filename', async (req, res) => {
     const { size, filename } = req.params;
-    const allowSizes = ['w300', 'w342', 'w500', 'w780', 'w1280', 'original'];
+    const allowSizes = ['w185', 'w300', 'w342', 'w500', 'w780', 'w1280', 'original'];
 
     // 安全检查：size 走白名单；filename 只允许 TMDB 实际格式 <字母数字>.<jpg/png/webp>，杜绝 '..' 路径穿越
     if (!allowSizes.includes(size) || !/^[A-Za-z0-9]+\.(jpg|jpeg|png|webp)$/i.test(filename)) {
@@ -1634,8 +1749,10 @@ app.get('/api/tmdb-image/:size/:filename', async (req, res) => {
 
 // ========== API: /api/search (SSE 流式搜索) ==========
 app.get('/api/search', async (req, res) => {
-    const keyword = req.query.wd;
+    const rawKeyword = req.query.wd;
     const stream = req.query.stream === 'true';
+    // 🈶 繁体词换成简体去搜(与 server.js 同;指定了一个站的不换)
+    const keyword = (typeof rawKeyword === 'string' && !req.query.site_key) ? toHans(rawKeyword) : rawKeyword;
 
     if (!keyword) {
         return res.status(400).json({ error: 'Missing keyword' });
@@ -1665,6 +1782,10 @@ app.get('/api/search', async (req, res) => {
     }
     sites = withKzSites(sites);   // 🎌 内置规则站
     const originalTitle = req.query.original || '';
+    const relK = relevance ? relevance.keywords(keyword, originalTitle) : [];
+    let scoresLib = null;   // 资源站自带的豆瓣分(与 server.js 同,见 lib/scores)
+    if (!/^(1|true|yes|on)$/i.test(String(process.env.SCORES_DISABLE || ''))) { try { scoresLib = require('../lib/scores'); } catch (e) { /* 没有评分 */ } }
+    const relX = (item) => { const x = relevance ? relevance.extra(item) : {}; return Object.keys(x).length ? { _x: x } : {}; };
 
     if (sites.length === 0) {
         // 即使没有站点也要返回 SSE 格式，否则 EventSource 会报错
@@ -1700,8 +1821,10 @@ app.get('/api/search', async (req, res) => {
                 });
                 const data = response.data;
                 if (data.list) {
-                    data.list.forEach(item => {
+                    const sc = scoresLib ? scoresLib.itemScores(data.list, site.api) : null;
+                    data.list.forEach((item, i) => {
                         allResults.push({
+                            ...(sc ? sc[i] : null),
                             vod_id: item.vod_id,
                             vod_name: item.vod_name,
                             vod_pic: item.vod_pic,
@@ -1710,7 +1833,8 @@ app.get('/api/search', async (req, res) => {
                             vod_play_url: item.vod_play_url,
                             site_key: site.key,
                             site_name: site.name,
-                            site_profile
+                            site_profile,
+                            ...relX(item)
                         });
                     });
                 }
@@ -1719,7 +1843,8 @@ app.get('/api/search', async (req, res) => {
             }
         });
         await Promise.all(searchPromises);
-        return res.json({ list: allResults });
+        if (!relevance) return res.json({ list: allResults });
+        return res.json({ list: siteKey ? allResults.map(relevance.strip) : relevance.filter(allResults, relK) });   // 与 server.js 同
     }
 
     // SSE 流式响应
@@ -1727,6 +1852,9 @@ app.get('/api/search', async (req, res) => {
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
+    const sseSend = (items) => { if (!res.writableEnded) res.write(`data: ${JSON.stringify(items)}\n\n`); };
+    const gate = relevance ? relevance.createGate({ K: relK, send: sseSend }) : { push: (k, items) => sseSend(items), end() { } };
+    if (keyword !== rawKeyword) res.write(`event: hans\ndata: ${JSON.stringify({ from: rawKeyword, to: keyword })}\n\n`);   // 🈶 与 server.js 同
 
     const searchPromises = sites.map(async (site) => {
         const site_profile = profOf(site);   // 🏷️ 发出时附加(与 server.js 同)
@@ -1734,7 +1862,7 @@ app.get('/api/search', async (req, res) => {
             try {
                 const r = await kazumi.search(site.key, keyword, originalTitle);
                 const list = ((r && r.list) || []).map(item => ({ ...item, site_key: site.key, site_name: site.name, site_profile }));
-                if (list.length > 0) res.write(`data: ${JSON.stringify(list)}\n\n`);
+                if (list.length > 0) gate.push(site.key, list);
                 return list;
             } catch (err) { console.error(`[Search Error] ${site.name}:`, err.message); return []; }
         }
@@ -1745,7 +1873,9 @@ app.get('/api/search', async (req, res) => {
             });
 
             const data = response.data;
-            const list = data.list ? data.list.map(item => ({
+            const sc = scoresLib && data.list ? scoresLib.itemScores(data.list, site.api) : null;
+            const list = data.list ? data.list.map((item, i) => ({
+                ...(sc ? sc[i] : null),
                 vod_id: item.vod_id,
                 vod_name: item.vod_name,
                 vod_pic: item.vod_pic,
@@ -1757,12 +1887,11 @@ app.get('/api/search', async (req, res) => {
                 vod_play_url: item.vod_play_url,
                 site_key: site.key,
                 site_name: site.name,
-                site_profile
+                site_profile,
+                ...relX(item)
             })) : [];
 
-            if (list.length > 0) {
-                res.write(`data: ${JSON.stringify(list)}\n\n`);
-            }
+            if (list.length > 0) gate.push(site.key, list);
             return list;
         } catch (err) {
             console.error(`[Search Error] ${site.name}:`, err.message);
@@ -1771,6 +1900,7 @@ app.get('/api/search', async (req, res) => {
     });
 
     await Promise.all(searchPromises);
+    gate.end();
     res.write('event: done\ndata: {}\n\n');
     res.end();
 });
